@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.DS_Store
+
+# media: inputs, outputs and stems stay out of git
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.mp4
+*.mov
+*.mkv
+*.webm
+stems/
