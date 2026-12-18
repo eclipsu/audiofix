@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""
+Fix the VOICE in a video (or audio file) and put it back.
+
+  video ─► extract audio ─► separate (voice | background) ─► restore voice
+        ─► remix voice + original background ─► loudness master ─► mux into video
+
+Usage:
+  .venv/bin/python main.py input.mp4 [output.mp4] [options]
+
+Options:
+  --mode 0|1|2     VoiceFixer mode: 0 default, 1 extra pre-cleaning, 2 very damaged speech
+  --jobs N         parallel VoiceFixer workers (default: as many as fit in RAM, ~4 GB each)
+  --chunk S        chunk length in seconds, 2-30 (default 20). Shorter = more parallel, more seams
+  --bg-gain DB     background level change in dB when remixing (default 0 = original balance;
+                   e.g. -6 to push music/ambience under the voice)
+  --lufs L         final loudness target (default -14, YouTube's reference)
+  --device cpu|mps separation device (default cpu; it was faster than mps on an M5)
+  --stems DIR      also save the intermediate stems (voice, background, fixed voice, mix) here
+
+Output defaults to <input>_fixed.<ext>. Video is stream-copied (not re-encoded).
+
+Setup (once):
+  uv venv -p 3.11 .venv
+  VIRTUAL_ENV=.venv uv pip install voicefixer "torch==2.4.1" "torchaudio==2.4.1" "numpy<2" soundfile
+  VIRTUAL_ENV=.venv uv pip install --no-deps demucs==4.0.1
+  VIRTUAL_ENV=.venv uv pip install dora-search einops julius lameenc openunmix pyyaml tqdm
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
+
+import numpy as np
+import soundfile as sf
+
+warnings.filterwarnings("ignore")
+
+SR = 44100            # Demucs and VoiceFixer both work at 44.1 kHz
+OVERLAP = 1.0         # seconds of extra context on each side of a restore chunk
+MAX_CHUNK = 30        # VoiceFixer hard-cuts internally every 30 s; stay below that
+GB_PER_WORKER = 4     # measured ~3-3.7 GB peak per VoiceFixer worker
+
+
+def ffmpeg(*args):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True)
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# ── 1. ingest ────────────────────────────────────────────────────────────────
+def probe(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", path],
+                         check=True, capture_output=True, text=True).stdout
+    streams = json.loads(out)["streams"]
+    has_video = any(s["codec_type"] == "video" and
+                    s.get("disposition", {}).get("attached_pic", 0) == 0 for s in streams)
+    has_audio = any(s["codec_type"] == "audio" for s in streams)
+    return has_video, has_audio
+
+
+def extract_audio(src, dst):
+    ffmpeg("-i", src, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(SR),
+           "-c:a", "pcm_f32le", dst)
+
+
+# ── 2. separate ──────────────────────────────────────────────────────────────
+def separate(path, device):
+    """Return (voice, background) as float32 arrays shaped (samples, 2)."""
+    import torch
+    from demucs.apply import apply_model
+    from demucs.pretrained import get_model
+
+    model = get_model("htdemucs")
+    model.eval()
+    x, _ = sf.read(path, dtype="float32")
+    wav = torch.from_numpy(x.T.copy())
+    ref = wav.mean(0)
+    mean, std = ref.mean(), ref.std() + 1e-8
+    with torch.inference_mode():
+        out = apply_model(model, ((wav - mean) / std)[None], device=device,
+                          split=True, overlap=0.25, progress=False)[0]
+    out = out * std + mean
+    vi = model.sources.index("vocals")
+    voice = out[vi]
+    background = out.sum(0) - voice   # drums + bass + other
+    return voice.numpy().T.copy(), background.numpy().T.copy()
+
+
+# ── 3. restore voice (VoiceFixer, chunked + parallel) ───────────────────────
+_vf = None
+_mode = 0
+
+
+def _init_worker(mode, threads):
+    global _vf, _mode
+    warnings.filterwarnings("ignore")
+    import torch
+    torch.set_num_threads(threads)
+    from voicefixer import VoiceFixer
+    _vf, _mode = VoiceFixer(), mode
+
+
+def _restore_chunk(idx, audio):
+    import torch
+    with torch.inference_mode():
+        out = _vf.restore_inmem(audio, cuda=False, mode=_mode)
+    out = np.asarray(out, dtype=np.float32).reshape(-1)
+    if len(out) < len(audio):
+        out = np.pad(out, (0, len(audio) - len(out)))
+    return idx, out[: len(audio)]
+
+
+def restore_voice(x, mode, jobs, chunk_s):
+    """x: mono float32 at SR. Returns restored mono of the same length."""
+    n = len(x)
+    C, ov = int(chunk_s * SR), int(OVERLAP * SR)
+    nchunks = max(1, -(-n // C))
+    spans = [(max(0, i * C - ov), min(n, (i + 1) * C + ov)) for i in range(nchunks)]
+    jobs = max(1, min(jobs, nchunks))
+    threads = max(1, (os.cpu_count() or 1) // jobs)
+    log(f"restoring voice: {n / SR:.0f}s in {nchunks} chunks of {chunk_s:g}s, "
+        f"{jobs} workers x {threads} threads")
+
+    y = np.zeros(n)
+    wsum = np.zeros(n)
+    done = 0
+    with ProcessPoolExecutor(max_workers=jobs, initializer=_init_worker,
+                             initargs=(mode, threads)) as ex:
+        futs = [ex.submit(_restore_chunk, i, x[a:b]) for i, (a, b) in enumerate(spans)]
+        for f in as_completed(futs):
+            i, out = f.result()
+            a, b = spans[i]
+            # complementary linear ramps across the 2*OVERLAP zone at each boundary
+            w = np.ones(b - a)
+            r = min(2 * ov, b - a)
+            if a > 0:
+                w[:r] = np.linspace(0, 1, r, endpoint=False)
+            if b < n:
+                w[-r:] = np.minimum(w[-r:], np.linspace(1, 0, r, endpoint=False))
+            y[a:b] += out * w
+            wsum[a:b] += w
+            done += 1
+            print(f"    {done}/{nchunks} chunks", flush=True)
+    return (y / np.maximum(wsum, 1e-9)).astype(np.float32)
+
+
+def measure_lufs(path):
+    """Integrated loudness (EBU R128, gated, so silence doesn't skew it)."""
+    res = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", path, "-af", "ebur128",
+                          "-f", "null", "-"], capture_output=True, text=True, check=True)
+    line = [l for l in res.stderr.splitlines() if l.strip().startswith("I:")][-1]
+    return float(line.split()[1])
+
+
+# ── 4. remix + master ────────────────────────────────────────────────────────
+VOICE_POLISH = ",".join([
+    "highpass=f=80:poles=2",                              # rumble
+    "deesser=i=0.4:m=0.5:f=0.5",                          # sibilance the restorer can exaggerate
+    "equalizer=f=200:t=q:w=1:g=1.5",                      # warmth
+    "equalizer=f=3000:t=q:w=1.2:g=1",                     # presence
+    "acompressor=threshold=-24dB:ratio=2.5:attack=15:release=200",
+])
+
+
+def loudnorm_two_pass(src, dst, lufs, tp=-2.0, lra=11):  # -2 leaves room for AAC overshoot
+    """Measure, then apply a single linear gain (no pumping) to hit the target."""
+    first = f"loudnorm=I={lufs}:TP={tp}:LRA={lra}:print_format=json"
+    res = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", src, "-af", first,
+                          "-f", "null", "-"], check=True, capture_output=True, text=True)
+    stats = json.loads(res.stderr[res.stderr.rindex("{"):res.stderr.rindex("}") + 1])
+    second = (f"loudnorm=I={lufs}:TP={tp}:LRA={lra}:linear=true"
+              f":measured_I={stats['input_i']}:measured_TP={stats['input_tp']}"
+              f":measured_LRA={stats['input_lra']}:measured_thresh={stats['input_thresh']}"
+              f":offset={stats['target_offset']}")
+    ffmpeg("-i", src, "-af", second, "-ar", "48000", "-c:a", "pcm_s24le", dst)
+
+
+# ── 5. mux ───────────────────────────────────────────────────────────────────
+def mux(video_src, audio, dst):
+    ext = os.path.splitext(dst)[1].lower()
+    acodec = ["-c:a", "libopus", "-b:a", "192k"] if ext == ".webm" else \
+             ["-c:a", "aac", "-b:a", "320k"]
+    extra = ["-movflags", "+faststart"] if ext in (".mp4", ".mov", ".m4v") else []
+    ffmpeg("-i", video_src, "-i", audio,
+           "-map", "0:v", "-map", "1:a", "-map", "0:s?",   # keep subtitles if any
+           "-c:v", "copy", "-c:s", "copy", *acodec, "-ar", "48000",
+           "-map_metadata", "0", "-shortest", *extra, dst)
+
+
+# ── main ─────────────────────────────────────────────────────────────────────
+def default_jobs():
+    try:
+        ram_gb = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True,
+                                    text=True).stdout) / 1e9
+    except Exception:
+        ram_gb = 8
+    return max(1, min(os.cpu_count() or 1, int(ram_gb // GB_PER_WORKER)))
+
+
+def main():
+    p = argparse.ArgumentParser(description="Fix the voice in a video and put it back.")
+    p.add_argument("src")
+    p.add_argument("dst", nargs="?")
+    p.add_argument("--mode", type=int, default=0, choices=[0, 1, 2])
+    p.add_argument("--jobs", type=int, default=default_jobs())
+    p.add_argument("--chunk", type=float, default=20.0)
+    p.add_argument("--bg-gain", type=float, default=0.0)
+    p.add_argument("--lufs", type=float, default=-14.0)
+    p.add_argument("--device", default="cpu", choices=["cpu", "mps"])
+    p.add_argument("--stems")
+    a = p.parse_args()
+    if not 2 <= a.chunk <= MAX_CHUNK:
+        sys.exit(f"--chunk must be between 2 and {MAX_CHUNK} seconds")
+
+    has_video, has_audio = probe(a.src)
+    if not has_audio:
+        sys.exit("input has no audio stream")
+    stem, ext = os.path.splitext(a.src)
+    dst = a.dst or f"{stem}_fixed{ext if has_video else '.wav'}"
+    t0 = time.time()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        P = lambda name: os.path.join(tmp, name)
+
+        log(f"1/5 ingest: {a.src} ({'video' if has_video else 'audio only'})")
+        extract_audio(a.src, P("orig.wav"))
+
+        log("2/5 separating voice from background (Demucs htdemucs)")
+        voice, bg = separate(P("orig.wav"), a.device)
+        sf.write(P("voice.wav"), voice, SR, subtype="FLOAT")
+        sf.write(P("background.wav"), bg, SR, subtype="FLOAT")
+
+        log("3/5 restoring voice (VoiceFixer)")
+        vmono = voice.mean(1)
+        sf.write(P("voice_mono.wav"), vmono, SR, subtype="FLOAT")
+        voice_lufs = measure_lufs(P("voice_mono.wav"))
+        pre_gain = 10 ** ((-23 - voice_lufs) / 20)   # feed the model a sane, unclipped level
+        fixed = restore_voice((vmono * pre_gain).astype(np.float32), a.mode, a.jobs, a.chunk)
+        sf.write(P("voice_restored.wav"), fixed, SR, subtype="FLOAT")
+        ffmpeg("-i", P("voice_restored.wav"), "-af", VOICE_POLISH, "-c:a", "pcm_f32le",
+               P("voice_polished.wav"))
+        # put the fixed voice back at the original voice loudness, so the
+        # voice/background balance matches the source (adjust with --bg-gain)
+        gain_db = voice_lufs - measure_lufs(P("voice_polished.wav"))
+        ffmpeg("-i", P("voice_polished.wav"), "-af", f"volume={gain_db:.2f}dB",
+               "-c:a", "pcm_f32le", P("voice_fixed.wav"))
+
+        log("4/5 remixing with original background + loudness master")
+        bg_lin = 10 ** (a.bg_gain / 20)
+        ffmpeg("-i", P("voice_fixed.wav"), "-i", P("background.wav"), "-filter_complex",
+               f"[0:a]pan=stereo|c0=c0|c1=c0[v];[1:a]volume={bg_lin:.4f}[b];"
+               f"[v][b]amix=inputs=2:normalize=0:duration=longest",
+               "-c:a", "pcm_f32le", P("mix_raw.wav"))
+        loudnorm_two_pass(P("mix_raw.wav"), P("mix.wav"), a.lufs)
+
+        if has_video:
+            log(f"5/5 muxing into video: {dst}")
+            mux(a.src, P("mix.wav"), dst)
+        else:
+            log(f"5/5 no video stream; writing audio: {dst}")
+            shutil.copy(P("mix.wav"), dst)
+
+        if a.stems:
+            os.makedirs(a.stems, exist_ok=True)
+            for n in ("voice.wav", "background.wav", "voice_fixed.wav", "mix.wav"):
+                shutil.copy(P(n), os.path.join(a.stems, n))
+            log(f"stems saved in {a.stems}")
+
+    log(f"done in {time.time() - t0:.0f}s → {dst}")
+
+
+if __name__ == "__main__":
+    main()
