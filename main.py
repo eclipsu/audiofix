@@ -10,7 +10,7 @@ Usage:
 
 Options:
   --mode 0|1|2     VoiceFixer mode: 0 default, 1 extra pre-cleaning, 2 very damaged speech
-  --jobs N         parallel VoiceFixer workers (default: as many as fit in RAM, ~4 GB each)
+  --jobs N         parallel VoiceFixer workers (default: as many as fit in free RAM, ~4 GB each)
   --chunk S        chunk length in seconds, 2-30 (default 20). Shorter = more parallel, more seams
   --bg-gain DB     background level change in dB when remixing (default 0 = original balance;
                    e.g. -6 to push music/ambience under the voice)
@@ -197,13 +197,29 @@ def mux(video_src, audio, dst):
 
 
 # ── main ─────────────────────────────────────────────────────────────────────
-def default_jobs():
+def available_ram_gb():
+    """RAM the system can hand out right now (free + reclaimable), not total RAM."""
     try:
-        ram_gb = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True,
-                                    text=True).stdout) / 1e9
+        out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+        page = int(out.split("page size of ")[1].split()[0])
+        pages = {k.strip(): int(v.strip().rstrip(".")) for k, v in
+                 (l.split(":") for l in out.splitlines()[1:] if ":" in l)}
+        free = sum(pages.get(k, 0) for k in
+                   ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"))
+        return free * page / 1e9
     except Exception:
-        ram_gb = 8
-    return max(1, min(os.cpu_count() or 1, int(ram_gb // GB_PER_WORKER)))
+        try:  # Linux
+            with open("/proc/meminfo") as f:
+                return int(next(l for l in f if l.startswith("MemAvailable")).split()[1]) / 1e6
+        except Exception:
+            return 8.0
+
+
+def default_jobs():
+    # keep ~2 GB back for the OS and the main process; going over this swapped
+    # hard and once took the whole machine down
+    usable = available_ram_gb() - 2
+    return max(1, min(os.cpu_count() or 1, int(usable // GB_PER_WORKER)))
 
 
 def main():
@@ -211,7 +227,7 @@ def main():
     p.add_argument("src")
     p.add_argument("dst", nargs="?")
     p.add_argument("--mode", type=int, default=0, choices=[0, 1, 2])
-    p.add_argument("--jobs", type=int, default=default_jobs())
+    p.add_argument("--jobs", type=int)
     p.add_argument("--chunk", type=float, default=20.0)
     p.add_argument("--bg-gain", type=float, default=0.0)
     p.add_argument("--lufs", type=float, default=-14.0)
@@ -244,7 +260,11 @@ def main():
         sf.write(P("voice_mono.wav"), vmono, SR, subtype="FLOAT")
         voice_lufs = measure_lufs(P("voice_mono.wav"))
         pre_gain = 10 ** ((-23 - voice_lufs) / 20)   # feed the model a sane, unclipped level
-        fixed = restore_voice((vmono * pre_gain).astype(np.float32), a.mode, a.jobs, a.chunk)
+        jobs = a.jobs or default_jobs()   # measured now, after Demucs, against free RAM
+        if a.jobs and a.jobs > default_jobs():
+            print(f"warning: --jobs {a.jobs} needs ~{a.jobs * GB_PER_WORKER} GB but only "
+                  f"~{available_ram_gb():.1f} GB is free; expect heavy swapping", file=sys.stderr)
+        fixed = restore_voice((vmono * pre_gain).astype(np.float32), a.mode, jobs, a.chunk)
         sf.write(P("voice_restored.wav"), fixed, SR, subtype="FLOAT")
         ffmpeg("-i", P("voice_restored.wav"), "-af", VOICE_POLISH, "-c:a", "pcm_f32le",
                P("voice_polished.wav"))

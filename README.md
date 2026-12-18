@@ -89,7 +89,7 @@ Audio-only files work too (`.wav`, `.mp3`, `.m4a`...). You get a `.wav` back.
 | `--mode 0\|1\|2` | `0` | VoiceFixer strength. Try `2` if the voice is really badly damaged, `1` if `0` leaves hiss behind. |
 | `--stems DIR` | off | Also save the voice, background, fixed voice and final mix as separate WAVs. Great for checking what each step did. |
 | `--lufs L` | `-14` | Final loudness. −14 is what YouTube normalises to. |
-| `--jobs N` | fits in RAM | Parallel restore workers. Each one needs ~3-4 GB, so the default is RAM ÷ 4 GB. |
+| `--jobs N` | fits in free RAM | Parallel restore workers. Each one needs ~3-4 GB, so the default is (free RAM − 2 GB) ÷ 4 GB, checked after separation finishes. Asking for more prints a warning. |
 | `--chunk S` | `20` | Restore chunk length in seconds (2-30). Chunks are crossfaded, so seams shouldn't be audible. |
 | `--device cpu\|mps` | `cpu` | Device for the voice split. CPU was actually faster than the Apple GPU in testing. |
 

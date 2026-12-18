@@ -12,4 +12,4 @@ __pycache__/
 *.mov
 *.mkv
 *.webm
-stems/
+stems*/
