@@ -1,28 +1,44 @@
 #!/usr/bin/env python3
 """
-Fix the VOICE in a video (or audio file) and put it back.
+Fix clipped, crackly audio in a video (or audio file) and put it back.
 
-  video ─► extract audio ─► separate (voice | background) ─► restore voice
-        ─► remix voice + original background ─► loudness master ─► mux into video
+Default method (declip): repair the clipped peaks in place.
+
+  video ─► extract audio ─► find clipped samples ─► rebuild only those samples
+        ─► loudness master ─► mux into video
+
+Every sample that wasn't clipped is kept exactly as recorded, so the voice,
+music and room sound are all the original audio.
+
+Old method (--method rebuild): separate the voice and re-synthesise it with
+VoiceFixer. Cleaner on wrecked speech, but it's a re-created voice.
 
 Usage:
   .venv/bin/python main.py input.mp4 [output.mp4] [options]
 
 Options:
+  --method declip|rebuild   default declip
+  --clip-level L   level the audio was clipped at, 0-1 (default: detected)
+  --jobs N         parallel workers. declip: default all cores (light on RAM).
+                   rebuild: default as many as fit in free RAM, ~4 GB each
+
+Rebuild-only options:
   --mode 0|1|2     VoiceFixer mode: 0 default, 1 extra pre-cleaning, 2 very damaged speech
-  --jobs N         parallel VoiceFixer workers (default: as many as fit in free RAM, ~4 GB each)
   --chunk S        chunk length in seconds, 2-30 (default 20). Shorter = more parallel, more seams
   --bg-gain DB     background level change in dB when remixing (default 0 = original balance;
                    e.g. -6 to push music/ambience under the voice)
-  --lufs L         final loudness target (default -14, YouTube's reference)
   --device cpu|mps separation device (default cpu; it was faster than mps on an M5)
-  --stems DIR      also save the intermediate stems (voice, background, fixed voice, mix) here
+
+Both:
+  --lufs L         final loudness target (default -14, YouTube's reference)
+  --stems DIR      also save intermediate files here (declip: original, declipped, mix;
+                   rebuild: voice, background, fixed voice, mix)
 
 Output defaults to <input>_fixed.<ext>. Video is stream-copied (not re-encoded).
 
 Setup (once):
   uv venv -p 3.11 .venv
-  VIRTUAL_ENV=.venv uv pip install voicefixer "torch==2.4.1" "torchaudio==2.4.1" "numpy<2" soundfile
+  VIRTUAL_ENV=.venv uv pip install voicefixer "torch==2.4.1" "torchaudio==2.4.1" "numpy<2" soundfile scipy
   VIRTUAL_ENV=.venv uv pip install --no-deps demucs==4.0.1
   VIRTUAL_ENV=.venv uv pip install dora-search einops julius lameenc openunmix pyyaml tqdm
 """
@@ -95,7 +111,113 @@ def separate(path, device):
     return voice.numpy().T.copy(), background.numpy().T.copy()
 
 
-# ── 3. restore voice (VoiceFixer, chunked + parallel) ───────────────────────
+# ── 3a. declip (default method) ─────────────────────────────────────────────
+DECLIP_SR = 48000     # work at the source rate so resampling doesn't smear the flat tops
+DECLIP_NPER, DECLIP_HOP = 1024, 256
+DECLIP_ITERS = 150
+DECLIP_BLOCK, DECLIP_OVERLAP = 2.0, 0.25   # seconds
+
+
+def detect_clip_level(x):
+    """The level the waveform was cut flat at.
+
+    Clipped audio piles up just under the clip level, so the histogram of |x|
+    has a spike there. Lossy encoding after the clip smears it a little, which
+    is why the threshold used for repair sits a bit under the detected level.
+    """
+    a = np.abs(x).ravel()
+    a = a[a > 0.25 * a.max()]
+    hist, edges = np.histogram(a, bins=400, range=(0, a.max()))
+    top = edges[:-1] > 0.5 * a.max()
+    return float(edges[np.argmax(hist * top)])
+
+
+def _declip_block(x, theta):
+    """Consistent iterative hard thresholding on one block.
+
+    Trusted samples (|x| < theta) are copied back unchanged on every pass.
+    Clipped ones are re-estimated as the sparsest STFT signal that agrees with
+    the trusted samples and never comes out smaller than the clipped value.
+    """
+    from scipy.signal import istft, stft
+    trusted = np.abs(x) < theta
+    pos, neg = x >= theta, x <= -theta
+    if not (pos.any() or neg.any()):
+        return x.copy()
+    n, y = len(x), x.astype(np.float64)
+    kw = dict(nperseg=DECLIP_NPER, noverlap=DECLIP_NPER - DECLIP_HOP)
+    for k in range(DECLIP_ITERS):
+        _, _, Z = stft(y, boundary="even", padded=True, **kw)
+        keep = 0.002 * (0.25 / 0.002) ** (k / (DECLIP_ITERS - 1))   # 0.2% → 25% of coefficients
+        mag = np.abs(Z)
+        Z[mag < np.quantile(mag, 1 - keep)] = 0
+        _, y = istft(Z, boundary=True, **kw)
+        y = y[:n] if len(y) >= n else np.pad(y, (0, n - len(y)))
+        y[trusted] = x[trusted]
+        y[pos] = np.maximum(y[pos], x[pos])   # the real peak was at least this high
+        y[neg] = np.minimum(y[neg], x[neg])
+    return y
+
+
+def _declip_job(args):
+    i, ch, a, b, block, theta = args
+    return i, ch, a, b, _declip_block(block, theta)
+
+
+def declip(x, theta, jobs):
+    """x: float array (samples, channels). Returns the declipped array."""
+    n, nch = x.shape
+    B, ov = int(DECLIP_BLOCK * DECLIP_SR), int(DECLIP_OVERLAP * DECLIP_SR)
+    spans = [(max(0, s - ov), min(n, s + B + ov)) for s in range(0, n, B)]
+    tasks = [(i, ch, a, b, x[a:b, ch], theta) for i, (a, b) in enumerate(spans) for ch in range(nch)]
+    log(f"declipping: {n / DECLIP_SR:.0f}s, {nch} ch, {len(tasks)} blocks, {jobs} workers")
+    out, wsum = np.zeros((n, nch)), np.zeros(n)
+    for a, b in spans:
+        w = np.ones(b - a)
+        r = min(2 * ov, b - a)
+        if a > 0:
+            w[:r] = np.linspace(0, 1, r, endpoint=False)
+        if b < n:
+            w[-r:] = np.minimum(w[-r:], np.linspace(1, 0, r, endpoint=False))
+        wsum[a:b] += w
+    done, step = 0, max(1, len(tasks) // 10)
+    with ProcessPoolExecutor(max_workers=jobs) as ex:
+        for i, ch, a, b, y in ex.map(_declip_job, tasks, chunksize=4):
+            w = np.ones(b - a)
+            r = min(2 * ov, b - a)
+            if a > 0:
+                w[:r] = np.linspace(0, 1, r, endpoint=False)
+            if b < n:
+                w[-r:] = np.minimum(w[-r:], np.linspace(1, 0, r, endpoint=False))
+            out[a:b, ch] += y * w
+            done += 1
+            if done % step == 0 or done == len(tasks):
+                print(f"    {done}/{len(tasks)} blocks", flush=True)
+    return (out / np.maximum(wsum, 1e-9)[:, None]).astype(np.float32)
+
+
+def run_declip(a, P, has_video, dst):
+    log("1/4 ingest: " + a.src + (" (video)" if has_video else " (audio only)"))
+    ffmpeg("-i", a.src, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(DECLIP_SR),
+           "-c:a", "pcm_f32le", P("orig.wav"))
+    x, _ = sf.read(P("orig.wav"), dtype="float32")
+
+    level = a.clip_level or detect_clip_level(x)
+    theta = 0.94 * level
+    frac = np.mean(np.abs(x) >= theta) * 100
+    log(f"2/4 clip level {level:.3f}{' (detected)' if not a.clip_level else ''}; "
+        f"{frac:.1f}% of samples treated as clipped")
+    if frac < 0.05:
+        log("    almost nothing is clipped; output will be close to the input")
+    y = declip(x, theta, a.jobs or os.cpu_count() or 1)
+    sf.write(P("declipped.wav"), y, DECLIP_SR, subtype="FLOAT")
+
+    log("3/4 loudness master (one linear gain, no limiter)")
+    loudnorm_two_pass(P("declipped.wav"), P("mix.wav"), a.lufs)
+    finish(a, P, has_video, dst, "4/4", ("orig.wav", "declipped.wav", "mix.wav"))
+
+
+# ── 3b. rebuild voice (VoiceFixer, chunked + parallel) ──────────────────────
 _vf = None
 _mode = 0
 
@@ -222,10 +344,64 @@ def default_jobs():
     return max(1, min(os.cpu_count() or 1, int(usable // GB_PER_WORKER)))
 
 
+def finish(a, P, has_video, dst, step, stems):
+    if has_video:
+        log(f"{step} muxing into video: {dst}")
+        mux(a.src, P("mix.wav"), dst)
+    else:
+        log(f"{step} no video stream; writing audio: {dst}")
+        shutil.copy(P("mix.wav"), dst)
+    if a.stems:
+        os.makedirs(a.stems, exist_ok=True)
+        for n in stems:
+            shutil.copy(P(n), os.path.join(a.stems, n))
+        log(f"stems saved in {a.stems}")
+
+
+def run_rebuild(a, P, has_video, dst):
+    log(f"1/5 ingest: {a.src} ({'video' if has_video else 'audio only'})")
+    extract_audio(a.src, P("orig.wav"))
+
+    log("2/5 separating voice from background (Demucs htdemucs)")
+    voice, bg = separate(P("orig.wav"), a.device)
+    sf.write(P("voice.wav"), voice, SR, subtype="FLOAT")
+    sf.write(P("background.wav"), bg, SR, subtype="FLOAT")
+
+    log("3/5 rebuilding voice (VoiceFixer)")
+    vmono = voice.mean(1)
+    sf.write(P("voice_mono.wav"), vmono, SR, subtype="FLOAT")
+    voice_lufs = measure_lufs(P("voice_mono.wav"))
+    pre_gain = 10 ** ((-23 - voice_lufs) / 20)   # feed the model a sane, unclipped level
+    jobs = a.jobs or default_jobs()   # measured now, after Demucs, against free RAM
+    if a.jobs and a.jobs > default_jobs():
+        print(f"warning: --jobs {a.jobs} needs ~{a.jobs * GB_PER_WORKER} GB but only "
+              f"~{available_ram_gb():.1f} GB is free; expect heavy swapping", file=sys.stderr)
+    fixed = restore_voice((vmono * pre_gain).astype(np.float32), a.mode, jobs, a.chunk)
+    sf.write(P("voice_restored.wav"), fixed, SR, subtype="FLOAT")
+    ffmpeg("-i", P("voice_restored.wav"), "-af", VOICE_POLISH, "-c:a", "pcm_f32le",
+           P("voice_polished.wav"))
+    # put the fixed voice back at the original voice loudness, so the
+    # voice/background balance matches the source (adjust with --bg-gain)
+    gain_db = voice_lufs - measure_lufs(P("voice_polished.wav"))
+    ffmpeg("-i", P("voice_polished.wav"), "-af", f"volume={gain_db:.2f}dB",
+           "-c:a", "pcm_f32le", P("voice_fixed.wav"))
+
+    log("4/5 remixing with original background + loudness master")
+    bg_lin = 10 ** (a.bg_gain / 20)
+    ffmpeg("-i", P("voice_fixed.wav"), "-i", P("background.wav"), "-filter_complex",
+           f"[0:a]pan=stereo|c0=c0|c1=c0[v];[1:a]volume={bg_lin:.4f}[b];"
+           f"[v][b]amix=inputs=2:normalize=0:duration=longest",
+           "-c:a", "pcm_f32le", P("mix_raw.wav"))
+    loudnorm_two_pass(P("mix_raw.wav"), P("mix.wav"), a.lufs)
+    finish(a, P, has_video, dst, "5/5", ("voice.wav", "background.wav", "voice_fixed.wav", "mix.wav"))
+
+
 def main():
-    p = argparse.ArgumentParser(description="Fix the voice in a video and put it back.")
+    p = argparse.ArgumentParser(description="Fix clipped, crackly audio in a video and put it back.")
     p.add_argument("src")
     p.add_argument("dst", nargs="?")
+    p.add_argument("--method", default="declip", choices=["declip", "rebuild"])
+    p.add_argument("--clip-level", type=float)
     p.add_argument("--mode", type=int, default=0, choices=[0, 1, 2])
     p.add_argument("--jobs", type=int)
     p.add_argument("--chunk", type=float, default=20.0)
@@ -236,6 +412,8 @@ def main():
     a = p.parse_args()
     if not 2 <= a.chunk <= MAX_CHUNK:
         sys.exit(f"--chunk must be between 2 and {MAX_CHUNK} seconds")
+    if a.clip_level is not None and not 0 < a.clip_level <= 1.5:
+        sys.exit("--clip-level must be between 0 and 1.5")
 
     has_video, has_audio = probe(a.src)
     if not has_audio:
@@ -246,54 +424,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         P = lambda name: os.path.join(tmp, name)
-
-        log(f"1/5 ingest: {a.src} ({'video' if has_video else 'audio only'})")
-        extract_audio(a.src, P("orig.wav"))
-
-        log("2/5 separating voice from background (Demucs htdemucs)")
-        voice, bg = separate(P("orig.wav"), a.device)
-        sf.write(P("voice.wav"), voice, SR, subtype="FLOAT")
-        sf.write(P("background.wav"), bg, SR, subtype="FLOAT")
-
-        log("3/5 restoring voice (VoiceFixer)")
-        vmono = voice.mean(1)
-        sf.write(P("voice_mono.wav"), vmono, SR, subtype="FLOAT")
-        voice_lufs = measure_lufs(P("voice_mono.wav"))
-        pre_gain = 10 ** ((-23 - voice_lufs) / 20)   # feed the model a sane, unclipped level
-        jobs = a.jobs or default_jobs()   # measured now, after Demucs, against free RAM
-        if a.jobs and a.jobs > default_jobs():
-            print(f"warning: --jobs {a.jobs} needs ~{a.jobs * GB_PER_WORKER} GB but only "
-                  f"~{available_ram_gb():.1f} GB is free; expect heavy swapping", file=sys.stderr)
-        fixed = restore_voice((vmono * pre_gain).astype(np.float32), a.mode, jobs, a.chunk)
-        sf.write(P("voice_restored.wav"), fixed, SR, subtype="FLOAT")
-        ffmpeg("-i", P("voice_restored.wav"), "-af", VOICE_POLISH, "-c:a", "pcm_f32le",
-               P("voice_polished.wav"))
-        # put the fixed voice back at the original voice loudness, so the
-        # voice/background balance matches the source (adjust with --bg-gain)
-        gain_db = voice_lufs - measure_lufs(P("voice_polished.wav"))
-        ffmpeg("-i", P("voice_polished.wav"), "-af", f"volume={gain_db:.2f}dB",
-               "-c:a", "pcm_f32le", P("voice_fixed.wav"))
-
-        log("4/5 remixing with original background + loudness master")
-        bg_lin = 10 ** (a.bg_gain / 20)
-        ffmpeg("-i", P("voice_fixed.wav"), "-i", P("background.wav"), "-filter_complex",
-               f"[0:a]pan=stereo|c0=c0|c1=c0[v];[1:a]volume={bg_lin:.4f}[b];"
-               f"[v][b]amix=inputs=2:normalize=0:duration=longest",
-               "-c:a", "pcm_f32le", P("mix_raw.wav"))
-        loudnorm_two_pass(P("mix_raw.wav"), P("mix.wav"), a.lufs)
-
-        if has_video:
-            log(f"5/5 muxing into video: {dst}")
-            mux(a.src, P("mix.wav"), dst)
-        else:
-            log(f"5/5 no video stream; writing audio: {dst}")
-            shutil.copy(P("mix.wav"), dst)
-
-        if a.stems:
-            os.makedirs(a.stems, exist_ok=True)
-            for n in ("voice.wav", "background.wav", "voice_fixed.wav", "mix.wav"):
-                shutil.copy(P(n), os.path.join(a.stems, n))
-            log(f"stems saved in {a.stems}")
+        (run_declip if a.method == "declip" else run_rebuild)(a, P, has_video, dst)
 
     log(f"done in {time.time() - t0:.0f}s → {dst}")
 
