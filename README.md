@@ -12,6 +12,29 @@ never re-encoded, so it's quick and you lose no quality.
 # → my_video_fixed.mp4
 ```
 
+## Before / after
+
+Eight seconds of the real video, played once as it was recorded and once
+after the fix. Turn the sound on.
+
+[![Before/after comparison video, click to play](docs/compare_before.png)](docs/before_after.mp4)
+
+▶ [Watch the comparison (16 s, with sound)](docs/before_after.mp4)
+
+The original voice was clipped flat against full scale for long stretches.
+After the fix, the peaks are back to a normal shape:
+
+![Waveform before and after](docs/waveform.png)
+
+In the spectrogram, the original has distortion smeared over the whole
+frequency range, so it looks like solid vertical bars. After the fix you can
+see the harmonics of the voice again, with quieter gaps between words:
+
+![Spectrogram before and after](docs/spectrogram.png)
+
+Both plots cover the same eight seconds as the video (6:38–6:46). The
+"after" side is also louder, because the output is mastered to −14 LUFS.
+
 ## Why this exists
 
 I had a recording where the mic gain was way too hot. The voice was
@@ -152,6 +175,7 @@ easy to bring up. Distorted audio has to be rebuilt.
 | `main.py` | The pipeline. |
 | `setup.sh` | One-time environment and model setup. |
 | `main_ffmpeg_only.py` | The original filter-only attempt. Kept for reference. It's fine for mild clicks, useless for real distortion. |
+| `docs/` | The before/after video and plots used in this README. |
 
 ## Troubleshooting
 

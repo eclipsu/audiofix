@@ -13,3 +13,6 @@ __pycache__/
 *.mkv
 *.webm
 stems*/
+
+# README media is the one exception
+!docs/*.mp4
