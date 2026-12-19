@@ -11,13 +11,18 @@ so it's quick and you lose no quality.
 ```
 .venv/bin/python main.py my_video.mp4
 # → my_video_fixed.mp4
+
+# make it sound like another video from the same channel
+.venv/bin/python main.py my_video.mp4 --reference good_video.mp4
 ```
 
 ## Before / after
 
-Five seconds of the real video, played once as it was and once after the fix.
-Both halves are at the same volume, so the only difference is the repair.
-Turn the sound on.
+Five seconds of the real video, played once as it was and once after the fix
+(declipped, then matched to the tone and loudness of
+[one of his other videos](https://youtu.be/da2qrrv7XgY)). Both halves are at
+the same loudness, so you're not just hearing one of them louder. Turn the
+sound on.
 
 [![Before/after comparison video, click to play](docs/compare_before.png)](docs/before_after.mp4)
 
@@ -73,12 +78,32 @@ video ──► extract audio ──► find samples stuck at the clip level
   that matches every untouched sample exactly and is at least as loud as the
   flat top at every clipped sample. Samples below the clip level come out
   bit-for-bit identical.
-- **Loudness:** one plain volume change to −14 LUFS. No limiter, so the
-  rebuilt peaks don't get squashed again.
+- **Loudness:** one plain volume change to −14 LUFS by default. No limiter is
+  needed at that level, so the rebuilt peaks stay as they are.
 
 On speech that I clipped on purpose (so the right answer was known), this got
 about 10 dB closer to the original than the clipped version, at both 5% and
 10% of samples clipped.
+
+### Making it sound like the rest of the channel
+
+Fixing the clipping isn't the whole job. The video also has to sound like the
+channel's other uploads, so `--reference` takes one of those and copies two
+things from it:
+
+- **Tone.** It compares the average speech spectrum of both, from 200 Hz to
+  16 kHz, and applies the difference as a smooth EQ (at most ±6 dB). Below
+  200 Hz is left alone, because in a finished video that's mostly music, not
+  voice. On this video the correction came out small: about +1 to +2 dB
+  around 2 kHz and 6-11 kHz, everything else within a dB.
+- **Loudness.** It hits the reference's loudness (−10 LUFS here, where
+  YouTube's own reference is −14). Getting that loud needs about 3 dB of
+  peak limiting on the loudest syllables, done with a look-ahead limiter that
+  turns peaks down smoothly instead of cutting them flat.
+
+One thing it can't copy is the background music. His other videos have music
+about 13 dB under the voice. This one barely has any, and there's nothing to
+bring up.
 
 The old re-synthesis pipeline is still there as `--method rebuild` (Demucs to
 split off the voice, VoiceFixer to re-create it, then remix).
@@ -123,9 +148,10 @@ Audio-only files work too (`.wav`, `.mp3`, `.m4a`...). You get a `.wav` back.
 | Option | Default | What it does |
 |---|---|---|
 | `--method declip\|rebuild` | `declip` | `declip` repairs the clipped peaks and keeps everything else. `rebuild` re-creates the voice with VoiceFixer. |
+| `--reference F` | off | A video or audio file that sounds right. Copies its tone (EQ, 200 Hz-16 kHz, max ±6 dB) and loudness. |
 | `--clip-level L` | detected | The level the audio was cut flat at (0-1). Only needed if detection gets it wrong. It's printed on every run. |
-| `--lufs L` | `-14` | Final loudness. −14 is what YouTube normalises to. |
-| `--stems DIR` | off | Also save the in-between files. Declip: `orig.wav`, `declipped.wav`, `mix.wav`. Rebuild: voice, background, fixed voice, mix. |
+| `--lufs L` | `-14` | Final loudness. −14 is what YouTube normalises to. With `--reference`, the default is the reference's loudness. |
+| `--stems DIR` | off | Also save the in-between files. Declip: `orig.wav`, `declipped.wav`, `mix.wav` (plus `matched.wav` with `--reference`). Rebuild: voice, background, fixed voice, mix. |
 | `--jobs N` | see below | Parallel workers. Declip uses every core by default and needs very little RAM. Rebuild defaults to (free RAM − 2 GB) ÷ 4 GB, because each VoiceFixer worker needs 3-4 GB. |
 
 Rebuild only:
@@ -143,6 +169,9 @@ Rebuild only:
 # keep the in-between files and compare orig.wav with declipped.wav
 .venv/bin/python main.py clip.mp4 --stems stems/
 
+# match another upload from the same channel
+.venv/bin/python main.py clip.mp4 --reference good_video.mp4
+
 # detected clip level looks wrong? set it
 .venv/bin/python main.py clip.mp4 --clip-level 0.74
 ```
@@ -156,7 +185,8 @@ ffmpeg -ss 60 -t 45 -i long_video.mp4 -c copy clip.mp4
 ## How long it takes
 
 On an M5 MacBook (10 cores, 17 GB RAM), the 10.5 minute video took
-**2¼ minutes** with declip, almost all of it the peak repair. The old rebuild
+**under 2 minutes** with declip (with or without `--reference`), almost all of
+it the peak repair. The old rebuild
 method took about 6 minutes and needs 3-4 GB of RAM per worker.
 
 ## What it can't do

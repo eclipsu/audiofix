@@ -19,6 +19,8 @@ Usage:
 Options:
   --method declip|rebuild   default declip
   --clip-level L   level the audio was clipped at, 0-1 (default: detected)
+  --reference F    a video/audio file that sounds right (e.g. another upload from the same
+                   channel). Copies its tone (EQ, 200 Hz-16 kHz, max ±6 dB) and its loudness
   --jobs N         parallel workers. declip: default all cores (light on RAM).
                    rebuild: default as many as fit in free RAM, ~4 GB each
 
@@ -30,7 +32,7 @@ Rebuild-only options:
   --device cpu|mps separation device (default cpu; it was faster than mps on an M5)
 
 Both:
-  --lufs L         final loudness target (default -14, YouTube's reference)
+  --lufs L         final loudness target (default -14, or the reference's loudness)
   --stems DIR      also save intermediate files here (declip: original, declipped, mix;
                    rebuild: voice, background, fixed voice, mix)
 
@@ -196,6 +198,60 @@ def declip(x, theta, jobs):
     return (out / np.maximum(wsum, 1e-9)[:, None]).astype(np.float32)
 
 
+# ── 3c. match a reference (tone + loudness) ────────────────────────────────
+MATCH_BAND = (200, 16000)   # below 200 Hz a reference is mostly music/room, not voice
+MATCH_MAX_DB = 6.0
+
+
+def speech_spectrum(x, sr):
+    """Average spectrum (dB) of the louder half of 100 ms frames, i.e. mostly speech."""
+    from scipy.signal import welch
+    m = x.mean(1) if x.ndim > 1 else x
+    hop = sr // 10
+    f = m[: len(m) // hop * hop].reshape(-1, hop)
+    rms = np.sqrt((f ** 2).mean(1))
+    sel = f[rms > np.percentile(rms, 50)].ravel()
+    fr, p = welch(sel, sr, nperseg=8192)
+    return fr, 10 * np.log10(p + 1e-20)
+
+
+def match_eq_curve(ours, ref, sr):
+    """Smoothed dB correction that moves our tone towards the reference's."""
+    fr, a = speech_spectrum(ours, sr)
+    _, b = speech_spectrum(ref, sr)
+    centres = np.geomspace(MATCH_BAND[0], MATCH_BAND[1], 24)        # ~1/3 octave
+    diff = np.array([np.mean((b - a)[(fr >= c / 2 ** (1 / 6)) & (fr < c * 2 ** (1 / 6))])
+                     for c in centres])
+    mid = (centres > 300) & (centres < 3000)
+    diff -= diff[mid].mean()               # tone only; loudness is matched separately
+    diff = np.convolve(np.pad(diff, 1, mode="edge"), [0.25, 0.5, 0.25], "valid")
+    return centres, np.clip(diff, -MATCH_MAX_DB, MATCH_MAX_DB)
+
+
+def apply_eq(x, sr, centres, gains_db, taps=4097):
+    """Linear-phase FIR, flat outside the matched band."""
+    from scipy.signal import fftconvolve, firwin2
+    f = np.r_[0, MATCH_BAND[0] / 2, centres, min(sr / 2 - 1, MATCH_BAND[1] * 1.15), sr / 2]
+    g = np.r_[0, 0, gains_db, 0, 0]
+    h = firwin2(taps, f, 10 ** (g / 20), fs=sr)
+    return np.stack([fftconvolve(x[:, c], h, mode="same") for c in range(x.shape[1])], 1)
+
+
+def master(src, dst, lufs, tp_db=-1.5):   # -1.5 leaves room for AAC overshoot
+    """Gain to the target loudness; a look-ahead limiter catches only the peaks
+    that would go over tp_db (turned down smoothly, never cut flat)."""
+    gain = lufs - measure_lufs(src)
+    for _ in range(3):   # the limiter takes a little loudness off; correct for it
+        lim = 10 ** (tp_db / 20)
+        ffmpeg("-i", src, "-af",
+               f"volume={gain:.2f}dB,alimiter=limit={lim:.4f}:attack=5:release=80:level=disabled",
+               "-ar", "48000", "-c:a", "pcm_s24le", dst)
+        miss = lufs - measure_lufs(dst)
+        if abs(miss) < 0.2:
+            break
+        gain += miss
+
+
 def run_declip(a, P, has_video, dst):
     log("1/4 ingest: " + a.src + (" (video)" if has_video else " (audio only)"))
     ffmpeg("-i", a.src, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(DECLIP_SR),
@@ -212,9 +268,28 @@ def run_declip(a, P, has_video, dst):
     y = declip(x, theta, a.jobs or os.cpu_count() or 1)
     sf.write(P("declipped.wav"), y, DECLIP_SR, subtype="FLOAT")
 
-    log("3/4 loudness master (one linear gain, no limiter)")
-    loudnorm_two_pass(P("declipped.wav"), P("mix.wav"), a.lufs)
-    finish(a, P, has_video, dst, "4/4", ("orig.wav", "declipped.wav", "mix.wav"))
+    lufs = a.lufs
+    if a.reference:
+        log(f"3/4 matching tone and loudness to {a.reference}")
+        ffmpeg("-i", a.reference, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(DECLIP_SR),
+               "-c:a", "pcm_f32le", P("ref.wav"))
+        ref, _ = sf.read(P("ref.wav"), dtype="float32")
+        centres, gains = match_eq_curve(y, ref, DECLIP_SR)
+        log("    EQ: " + "  ".join(f"{c / 1000:.1f}k {g:+.1f}" if c >= 1000 else f"{c:.0f} {g:+.1f}"
+                                    for c, g in zip(centres[::3], gains[::3])))
+        y = apply_eq(y, DECLIP_SR, centres, gains).astype(np.float32)
+        sf.write(P("matched.wav"), y, DECLIP_SR, subtype="FLOAT")
+        if a.lufs is None:
+            lufs = measure_lufs(P("ref.wav"))
+        src = P("matched.wav")
+    else:
+        log("3/4 loudness master")
+        src = P("declipped.wav")
+    lufs = -14.0 if lufs is None else lufs
+    log(f"    target {lufs:.1f} LUFS, peaks limited to -1.5 dBFS")
+    master(src, P("mix.wav"), lufs)
+    finish(a, P, has_video, dst, "4/4",
+           ("orig.wav", "declipped.wav", "mix.wav") + (("matched.wav",) if a.reference else ()))
 
 
 # ── 3b. rebuild voice (VoiceFixer, chunked + parallel) ──────────────────────
@@ -392,7 +467,7 @@ def run_rebuild(a, P, has_video, dst):
            f"[0:a]pan=stereo|c0=c0|c1=c0[v];[1:a]volume={bg_lin:.4f}[b];"
            f"[v][b]amix=inputs=2:normalize=0:duration=longest",
            "-c:a", "pcm_f32le", P("mix_raw.wav"))
-    loudnorm_two_pass(P("mix_raw.wav"), P("mix.wav"), a.lufs)
+    loudnorm_two_pass(P("mix_raw.wav"), P("mix.wav"), -14.0 if a.lufs is None else a.lufs)
     finish(a, P, has_video, dst, "5/5", ("voice.wav", "background.wav", "voice_fixed.wav", "mix.wav"))
 
 
@@ -406,7 +481,8 @@ def main():
     p.add_argument("--jobs", type=int)
     p.add_argument("--chunk", type=float, default=20.0)
     p.add_argument("--bg-gain", type=float, default=0.0)
-    p.add_argument("--lufs", type=float, default=-14.0)
+    p.add_argument("--lufs", type=float)
+    p.add_argument("--reference")
     p.add_argument("--device", default="cpu", choices=["cpu", "mps"])
     p.add_argument("--stems")
     a = p.parse_args()
