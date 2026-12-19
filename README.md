@@ -38,7 +38,7 @@ Both plots cover the same eight seconds as the video (6:38–6:46). The
 ## Why this exists
 
 I built this for one job: fixing the audio on
-[this video](https://www.youtube.com/watch?v=mHME5PnGXoc) for a YouTuber. The
+[this video](https://www.youtube.com/watch?v=mHME5PnGXoc) by Tanka Dahal. The
 voice in it is saturated, crunchy and crackling all the way through, and it's
 been through YouTube's compression on top of that. The music and background
 sound are fine, so they needed to stay exactly as they were.
