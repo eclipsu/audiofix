@@ -37,9 +37,11 @@ Both plots cover the same eight seconds as the video (6:38–6:46). The
 
 ## Why this exists
 
-I had a recording where the mic gain was way too hot. The voice was
-saturated, crunchy and crackling all the way through, and the file had been
-through AAC compression on top of that.
+I built this for one job: fixing the audio on
+[this video](https://www.youtube.com/watch?v=mHME5PnGXoc) for a YouTuber. The
+voice in it is saturated, crunchy and crackling all the way through, and it's
+been through YouTube's compression on top of that. The music and background
+sound are fine, so they needed to stay exactly as they were.
 
 The first version of this was a chain of FFmpeg filters (declip, declick,
 denoise, compress). It didn't work. Those filters fix flat-topped clipping and
